@@ -375,37 +375,23 @@ export const isMemoUpdateAlreadyApplied = (memo: MemoDetail, item: SyncQueueItem
     JSON.stringify(memo.contentJson) === JSON.stringify(payload.contentJson);
 };
 
-type SyncQueuedChangesOptions = {
+let activeSyncPromise: Promise<SyncRunResult> | null = null;
+
+export const syncQueuedChanges = (options: {
   scope?: string;
   onMemoAcknowledged?: (memo: MemoDetail, item: SyncQueueItem, acknowledgement: MemoUpdateAcknowledgement) => void | Promise<void>;
   onSynced?: (memo: MemoDetail, item: SyncQueueItem) => void | Promise<void>;
   onActionSynced?: (result: SyncQueueResult, item: SyncQueueItem) => void | Promise<void>;
-};
-
-let activeSync: { scope?: string; accepting: boolean; promise: Promise<SyncRunResult> } | null = null;
-
-export const syncQueuedChanges = (options: SyncQueuedChangesOptions = {}): Promise<SyncRunResult> => {
-  if (activeSync) {
-    if (activeSync.scope === options.scope && activeSync.accepting) {
-      return activeSync.promise;
-    }
-    // A run that already snapshotted the queue will miss items queued mid-flight.
-    // Chain a follow-up pass after it settles instead of returning the stale run.
-    const retry = () => syncQueuedChanges(options);
-    return activeSync.promise.then(retry, retry);
+} = {}): Promise<SyncRunResult> => {
+  if (activeSyncPromise) {
+    return activeSyncPromise;
   }
 
-  const promise = runQueuedChanges(options, () => {
-    if (activeSync?.promise === promise) {
-      activeSync.accepting = false;
-    }
-  }).finally(() => {
-    if (activeSync?.promise === promise) {
-      activeSync = null;
-    }
+  activeSyncPromise = runQueuedChanges(options).finally(() => {
+    activeSyncPromise = null;
   });
-  activeSync = { scope: options.scope, accepting: true, promise };
-  return promise;
+
+  return activeSyncPromise;
 };
 
 const repairMappedMemoQueue = async (scope?: string) => {
@@ -429,7 +415,12 @@ const repairMappedMemoQueue = async (scope?: string) => {
   });
 };
 
-const runQueuedChanges = async (options: SyncQueuedChangesOptions, beforeSnapshot: () => void): Promise<SyncRunResult> => {
+const runQueuedChanges = async (options: {
+  scope?: string;
+  onMemoAcknowledged?: (memo: MemoDetail, item: SyncQueueItem, acknowledgement: MemoUpdateAcknowledgement) => void | Promise<void>;
+  onSynced?: (memo: MemoDetail, item: SyncQueueItem) => void | Promise<void>;
+  onActionSynced?: (result: SyncQueueResult, item: SyncQueueItem) => void | Promise<void>;
+}): Promise<SyncRunResult> => {
   const result = createEmptySyncRunResult();
 
   if (isBrowserOffline()) {
@@ -439,7 +430,6 @@ const runQueuedChanges = async (options: SyncQueuedChangesOptions, beforeSnapsho
   const now = new Date();
   await repairQueuedNotebookReferences(options.scope);
   await repairMappedMemoQueue(options.scope);
-  beforeSnapshot();
   const candidates = (await localDb.syncQueue.where("status").anyOf("pending", "error", "syncing").toArray())
     .filter((item) => canClaimQueueItem(item) && isSyncQueueItemAutoRetryable(item) && (!item.nextAttemptAt || new Date(item.nextAttemptAt) <= now))
     .sort((left, right) => left.createdAt.localeCompare(right.createdAt));
